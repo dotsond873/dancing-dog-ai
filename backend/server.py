@@ -1,5 +1,6 @@
 from __future__ import annotations
 from PIL import Image
+import json
 import asyncio
 import logging
 import mimetypes
@@ -11,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Literal
 
 import cloudinary
 import cloudinary.uploader
@@ -32,7 +33,8 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("dogs-music-parody")
 
 APP_NAME = "dogs-music-parody"
-ONE_MIN_BASE_URL = "https://api.1min.ai"
+HF_SPACE_URL = "https://kulkas2pintu-wan777.hf.space"
+HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
@@ -42,63 +44,27 @@ ALLOWED_VIDEO_EXTENSIONS = {"mp4", "mov", "m4v", "webm"}
 
 # Main app setup
 app = FastAPI(
-    title="Naughty Dawgz API",
+    title="Naughty Dawgs API",
     version="2.0.0",
 )
 
-# 🔧 FIX 1: ADD CORS MIDDLEWARE
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# 🔧 FIX 2: API ROUTES (critical for uploads!)
-api_router = APIRouter(prefix="/api")
-
-@api_router.post("/upload")
-async def upload_media(
-    file: UploadFile = File(...),
-    music: UploadFile = File(...),
-    prompt: str = Query(...),
-    duration: int = 10,
-    aspect_ratio: str = "16:9",
-):
-    try:
-        # ✅ VALIDATE FILE SIZE/TYPE (your existing logic)
-        if file.size > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "File too large (max 50MB)")
-        if file_extension(file.filename) not in ALLOWED_IMAGE_EXTENSIONS:
-            raise HTTPException(400, "Invalid image format")
-
-        # ✅ ADD YOUR EXISTING UPLOAD LOGIC HERE (e.g., upload_to_cloudinary)
-        # (Don’t delete your custom code—keep it below this block!)
-
-        return {"status": "success", "file": file.filename}
-    except Exception as e:
-        logger.error("Upload failed: %s", e)
-        raise HTTPException(500, "Internal error")
-
-@api_router.get("/videos")
-async def get_videos():
-    # ✅ ADD YOUR EXISTING MONGODB LOGIC HERE
-    # (Don’t delete your custom code—keep it below this block!)
-
-    return {"videos": [{"url": "example.com/video1.mp4"}]}
-
-# 🔧 ADD YOUR OTHER ROUTES (e.g., /welcome-video)
-@api_router.post("/welcome-video")
-async def upload_welcome_video(...):
-    # ... (your existing logic)
-    return {"status": "success"}
-
-# ... (rest of your code—keep all existing functions below this)
-
-    title="Naughty Dawgz API",
-    version="2.0.0",
-)
+# Keep environment names compatible with the existing deployment.
+MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
+DB_NAME = os.getenv("DB_NAME", "dogs_music_parody")
+mongo_client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
+db = mongo_client[DB_NAME]
+cloudinary.config(secure=True)  # Reads CLOUDINARY_URL when configured.
+if not os.getenv("CLOUDINARY_URL"):
+    cloudinary.config(
+        cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+        api_key=os.getenv("CLOUDINARY_API_KEY"),
+        api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    )
+if not HF_TOKEN:
+    logger.warning(
+        "HF_TOKEN is not set. The Wan space rejects unauthenticated generation "
+        "requests, so generating will fail until it is configured."
+    )
 
 api_router = APIRouter(prefix="/api")
 
@@ -129,11 +95,12 @@ class MediaUpload(BaseModel):
 
 
 class GenerateVideoRequest(BaseModel):
-    subject_media_ids: List[str]
+    subject_media_ids: List[str] = Field(min_length=1, max_length=1)
     audio_file_id: Optional[str] = None
-    prompt: str
-    duration: int = 10
-    aspect_ratio: str = "16:9"
+    prompt: str = Field(min_length=1, max_length=2500)
+    duration: int = Field(default=10, ge=3, le=15)
+    audio_start_seconds: float = Field(default=0, ge=0, le=86400)
+    aspect_ratio: Literal["16:9", "9:16", "1:1"] = "16:9"
 
 
 class VideoGeneration(BaseModel):
@@ -147,6 +114,7 @@ class VideoGeneration(BaseModel):
     audio_file_id: Optional[str] = None
     prompt: str
     duration: int = 10
+    audio_start_seconds: float = 0
     aspect_ratio: str = "16:9"
 
     status: str = "pending"
@@ -214,13 +182,14 @@ def validate_upload(
         return "image"
 
     if normalized_type in {"audio", "music"}:
-        valid_content_type = (
-            content_type is not None
-            and content_type.startswith("audio/")
+        valid_content_type = content_type is not None and (
+            content_type.startswith("audio/")
+            or content_type.startswith("video/")
         )
 
         if (
             ext not in ALLOWED_AUDIO_EXTENSIONS
+            and ext not in ALLOWED_VIDEO_EXTENSIONS
             and not valid_content_type
         ):
             raise HTTPException(
@@ -342,241 +311,54 @@ async def download_bytes(
 
 
 # ============================================================
-# 1min.AI
+# Hugging Face Wan
 # ============================================================
 
-async def upload_image_to_1min(
-    filename: str,
-    content_type: str,
-    image_data: bytes,
-) -> str:
-
-    headers = {
-        "API-KEY": ONE_MIN_AI_API_KEY,
-    }
-
-    files = {
-        "asset": (
-            filename,
-            image_data,
-            content_type,
-        )
-    }
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        response = await client.post(
-            f"{ONE_MIN_BASE_URL}/api/assets",
-            headers=headers,
-            files=files,
-        )
-
-    if response.status_code >= 400:
-        raise RuntimeError(
-            "1min.AI image upload failed "
-            f"({response.status_code}): "
-            f"{response.text[:500]}"
-        )
-
-    payload = response.json()
-
-    asset_path = (
-        payload.get("fileContent", {}).get("path")
-        or payload.get("asset", {}).get("key")
-    )
-
-    if not asset_path:
-        raise RuntimeError(
-            "1min.AI did not return an asset path: "
-            f"{payload}"
-        )
-
-    return asset_path
-
-
-def normalize_duration(duration: int) -> str:
-    if duration >= 10:
-        return "10s"
-
-    return "5s"
-
-
 def normalize_aspect_ratio(value: str) -> str:
-    allowed = {
-        "1:1",
-        "16:9",
-        "9:16",
-        "4:3",
-        "3:4",
-        "21:9",
-        "9:21",
-    }
-
-    if value in allowed:
-        return value
-
-    return "16:9"
+    return value if value in {"1:1", "16:9", "9:16"} else "16:9"
 
 
-async def start_1min_video_job(
-    image_path: str,
-    prompt: str,
-    duration: int,
-    aspect_ratio: str,
-) -> str:
+def wan_request_data(image_url: str, prompt: str, duration: float) -> list:
+    """The 16 positional arguments /generate_video on the Space expects."""
 
-    headers = {
-        "API-KEY": ONE_MIN_AI_API_KEY,
-        "Content-Type": "application/json",
-    }
+    return [
+        {"path": image_url, "meta": {"_type": "gradio.FileData"}},
+        None, prompt, 4, "", duration, 1, 1, 42, True,
+        6, "UniPCMultistep", 3, 16, True, True,
+    ]
 
-    payload = {
-        "type": "IMAGE_TO_VIDEO",
-        "model": "kling",
-"conversationId": "IMAGE_TO_VIDEO",
-        "async": True,
-       "promptObject": {
-    "imageUrl": image_path,
-    "prompt": prompt,
-    "duration": duration,
-    "aspect_ratio": normalize_aspect_ratio(aspect_ratio),
-    "mode": "std",
-    "version": "1.6",
-    "cfg_scale": 0.5,
-    "negative_prompt": "",
 
-        },
-    }
-
-    async with httpx.AsyncClient(
-        timeout=120.0
-    ) as client:
-
+async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+    data = wan_request_data(image_url, prompt, duration)
+    async with httpx.AsyncClient(timeout=900.0, follow_redirects=True, headers=headers) as client:
         response = await client.post(
-            f"{ONE_MIN_BASE_URL}/api/features",
-            headers=headers,
-            json=payload,
+            f"{HF_SPACE_URL}/gradio_api/call/generate_video", json={"data": data}
         )
-
-    if response.status_code >= 400:
-        raise RuntimeError(
-            "1min.AI generation request failed "
-            f"({response.status_code}): "
-            f"{response.text[:500]}"
-        )
-
-    result = response.json()
-    record = result.get("aiRecord") or {}
-
-    job_id = (
-        record.get("uuid")
-        or result.get("uuid")
-    )
-
-    if not job_id:
-        raise RuntimeError(
-            "1min.AI did not return a job ID: "
-            f"{result}"
-        )
-
-    return job_id
-
-
-async def wait_for_1min_video(
-    job_id: str,
-) -> str:
-
-    headers = {
-        "API-KEY": ONE_MIN_AI_API_KEY,
-    }
-
-    async with httpx.AsyncClient(
-        timeout=60.0,
-        follow_redirects=True,
-    ) as client:
-
-        for _ in range(90):
-
-            response = await client.get(
-                f"{ONE_MIN_BASE_URL}/api/results/{job_id}",
-                headers=headers,
-            )
-
-            response.raise_for_status()
-
-            payload = response.json()
-            record = payload.get("aiRecord")
-
-            if not record:
-                raise RuntimeError(
-                    "1min.AI returned an unknown job ID."
-                )
-
-            status = str(
-                record.get("status", "")
-            ).upper()
-
-            if status == "SUCCESS":
-                temporary_url = record.get(
-                    "temporaryUrl"
-                )
-
-                if temporary_url:
-                    return temporary_url
-
-                result_object = (
-                    record
-                    .get("aiRecordDetail", {})
-                    .get("resultObject")
-                    or []
-                )
-
-                if (
-                    isinstance(result_object, list)
-                    and result_object
-                ):
-                    first_result = result_object[0]
-
-                    if (
-                        isinstance(first_result, str)
-                        and first_result.startswith("http")
-                    ):
-                        return first_result
-
-                raise RuntimeError(
-                    "1min.AI completed but returned "
-                    "no download URL."
-                )
-
-            if status in {
-                "FAILURE",
-                "FAILED",
-                "ERROR",
-            }:
-                error_result = (
-                    record
-                    .get("aiRecordDetail", {})
-                    .get("resultObject")
-                )
-
-                if isinstance(error_result, dict):
-                    message = (
-                        error_result.get("message")
-                        or str(error_result)
-                    )
-                else:
-                    message = str(
-                        error_result
-                        or "Unknown 1min.AI error"
-                    )
-
-                raise RuntimeError(message)
-
-            await asyncio.sleep(10)
-
-    raise RuntimeError(
-        "1min.AI video generation timed out "
-        "after 15 minutes."
-    )
+        response.raise_for_status()
+        event_id = response.json().get("event_id")
+        if not event_id:
+            raise RuntimeError("The video generator did not return a job ID.")
+        async with client.stream(
+            "GET", f"{HF_SPACE_URL}/gradio_api/call/generate_video/{event_id}"
+        ) as stream:
+            stream.raise_for_status()
+            event = ""
+            async for line in stream.aiter_lines():
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload = json.loads(line[5:].strip())
+                    if event == "error":
+                        message = str(payload or "The shared generator is busy or its daily GPU quota is exhausted. Try again later.")
+                        raise RuntimeError(message[:700])
+                    if event == "complete":
+                        if isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], dict):
+                            url = payload[1].get("url")
+                            if url and url.startswith(HF_SPACE_URL + "/"):
+                                return url
+                        raise RuntimeError("The generator finished without a video download.")
+    raise RuntimeError("The shared video generator timed out. Try again later.")
 
 
 # ============================================================
@@ -587,6 +369,7 @@ async def merge_music(
     video_data: bytes,
     audio_data: bytes,
     audio_ext: str,
+    start_seconds: float = 0,
 ) -> bytes:
 
     if not shutil.which("ffmpeg"):
@@ -610,6 +393,8 @@ async def merge_music(
             "-y",
             "-i",
             str(video_path),
+            "-ss",
+            str(start_seconds),
             "-i",
             str(audio_path),
             "-map",
@@ -622,6 +407,8 @@ async def merge_music(
             "aac",
             "-b:a",
             "192k",
+            "-af",
+            "apad",
             "-shortest",
             "-movflags",
             "+faststart",
@@ -709,56 +496,11 @@ async def generate_video_background(
                 "was not found."
             )
 
-        await set_video_status(
-            video_id,
-            "uploading_to_1min",
+        await set_video_status(video_id, "generating")
+        generated_url = await generate_wan_video(
+            subject["storage_path"], record["prompt"], record["duration"]
         )
-
-        image_data = await download_bytes(
-            subject["storage_path"]
-        )
-
-        image_path = await upload_image_to_1min(
-            subject.get(
-                "original_filename",
-                "subject.jpg",
-            ),
-            subject.get(
-                "content_type",
-                "image/jpeg",
-            ),
-            image_data,
-        )
-
-        await set_video_status(
-            video_id,
-            "generating",
-        )
-
-        provider_job_id = await start_1min_video_job(
-            image_path=image_path,
-            prompt=record["prompt"],
-            duration=record.get("duration", 10),
-            aspect_ratio=record.get(
-                "aspect_ratio",
-                "16:9",
-            ),
-        )
-
-        await set_video_status(
-            video_id,
-            "generating",
-            provider_job_id=provider_job_id,
-        )
-
-        generated_url = await wait_for_1min_video(
-            provider_job_id
-        )
-
-        video_data = await download_bytes(
-            generated_url,
-            timeout=300.0,
-        )
+        video_data = await download_bytes(generated_url, timeout=300.0)
 
         audio_file_id = record.get(
             "audio_file_id"
@@ -799,6 +541,7 @@ async def generate_video_background(
                         "original_filename"
                     )
                 ),
+                start_seconds=record.get("audio_start_seconds", 0),
             )
 
         await set_video_status(
@@ -806,7 +549,8 @@ async def generate_video_background(
             "saving",
         )
 
-        video_url = upload_to_cloudinary(
+        video_url = await asyncio.to_thread(
+            upload_to_cloudinary,
             f"{APP_NAME}/videos/{video_id}.mp4",
             video_data,
             resource_type="video",
@@ -843,11 +587,11 @@ async def generate_video_background(
 async def api_root() -> dict:
     return {
         "message": (
-            "NAUGHTY DAWGZ - "
+            "NAUGHTY DAWGS - "
             "AN ODB PRODUCTION API"
         ),
         "version": "2.0.0",
-        "video_provider": "1min.AI",
+        "video_provider": "Hugging Face Wan",
     }
 
 
@@ -869,6 +613,11 @@ async def health() -> dict:
         ),
         "database": database,
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "video_provider_configured": bool(HF_TOKEN),
+        "storage_configured": bool(
+            os.getenv("CLOUDINARY_URL")
+            or os.getenv("CLOUDINARY_CLOUD_NAME")
+        ),
     }
 
 
@@ -881,7 +630,7 @@ async def upload_media(
     media_type: str = Query(...),
 ) -> MediaUpload:
 
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
 
     normalized_type = validate_upload(
         file.filename,
@@ -915,7 +664,8 @@ async def upload_media(
     else:
         resource_type = "auto"
 
-    storage_path = upload_to_cloudinary(
+    storage_path = await asyncio.to_thread(
+        upload_to_cloudinary,
         (
             f"{APP_NAME}/uploads/"
             f"{media_id}.{ext}"
@@ -976,7 +726,7 @@ async def upload_welcome_video(
     file: UploadFile = File(...),
 ) -> MediaUpload:
 
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
 
     validate_upload(
         file.filename,
@@ -1000,7 +750,8 @@ async def upload_welcome_video(
     media_id = str(uuid.uuid4())
     ext = file_extension(file.filename) or "mp4"
 
-    storage_path = upload_to_cloudinary(
+    storage_path = await asyncio.to_thread(
+        upload_to_cloudinary,
         (
             f"{APP_NAME}/welcome/"
             f"{media_id}.{ext}"
@@ -1031,6 +782,7 @@ async def upload_welcome_video(
     return upload
 
 
+@api_router.head("/welcome-video")
 @api_router.get("/welcome-video")
 async def get_welcome_video():
 
@@ -1048,9 +800,11 @@ async def get_welcome_video():
             detail="No welcome video uploaded.",
         )
 
-    return RedirectResponse(
-        record["storage_path"]
-    )
+    video_url = record["storage_path"]
+    # Cloudinary converts legacy phone recordings to browser-compatible MP4.
+    if video_url.startswith("https://res.cloudinary.com/") and video_url.lower().endswith(".3gp"):
+        video_url = video_url[:-4] + ".mp4"
+    return RedirectResponse(video_url)
 
 
 @api_router.post(
@@ -1075,6 +829,18 @@ async def generate_video(
             detail="Upload a subject image first.",
         )
 
+    subject = await db.media_uploads.find_one({
+        "id": request.subject_media_ids[0], "media_type": "image", "is_deleted": False,
+    })
+    if not subject:
+        raise HTTPException(404, "The selected subject image was not found.")
+    if request.audio_file_id:
+        audio = await db.media_uploads.find_one({
+            "id": request.audio_file_id, "media_type": "audio", "is_deleted": False,
+        })
+        if not audio:
+            raise HTTPException(404, "The selected music file was not found.")
+
     generation = VideoGeneration(
         subject_media_ids=(
             request.subject_media_ids
@@ -1082,6 +848,7 @@ async def generate_video(
         audio_file_id=request.audio_file_id,
         prompt=prompt,
         duration=request.duration,
+        audio_start_seconds=request.audio_start_seconds,
         aspect_ratio=normalize_aspect_ratio(
             request.aspect_ratio
         ),
@@ -1098,6 +865,12 @@ async def generate_video(
     )
 
     return generation
+
+
+@api_router.get("/videos", response_model=List[VideoGeneration])
+async def list_videos() -> List[VideoGeneration]:
+    records = await db.video_generations.find({}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    return [VideoGeneration(**record) for record in records]
 
 
 @api_router.get(
@@ -1122,6 +895,7 @@ async def get_video_status(
     return VideoGeneration(**record)
 
 
+@api_router.get("/video-file/{video_id}", include_in_schema=False)
 @api_router.get(
     "/videos/{video_id}/content"
 )
