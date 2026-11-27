@@ -11,15 +11,27 @@ const LOGO_URL = "/file_00000000bda8720ca0c882cfd8b505ab.png";
 // ═══════════════════════════════════════════════════════════════════
 function WelcomePage({ onEnter }) {
   const API = getApi();
-  const [hasVideo, setHasVideo] = useState(false);
-  const [videoSrc, setVideoSrc] = useState("");
+  const [videoFailed, setVideoFailed] = useState(false);
+  const videoRef = useRef(null);
+
+  // Mount the video straight away and start it as soon as data arrives. The
+  // old version probed the API with a HEAD request and only rendered on
+  // success, so a CORS failure on the redirect to Cloudinary hid the video
+  // entirely instead of leaving playback to the element.
   useEffect(() => {
-    let cancelled = false;
-    axios.head(`${API}/welcome-video`).then(() => {
-      if (!cancelled) { setHasVideo(true); setVideoSrc(`${API}/welcome-video`); }
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [API]);
+    const video = videoRef.current;
+    if (!video) return undefined;
+    // iOS refuses to autoplay anything it does not consider muted.
+    video.muted = true;
+    const start = () => { video.play().catch(() => {}); };
+    video.addEventListener("loadeddata", start);
+    video.addEventListener("canplay", start);
+    start();
+    return () => {
+      video.removeEventListener("loadeddata", start);
+      video.removeEventListener("canplay", start);
+    };
+  }, []);
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-center p-4" style={{ backgroundColor: "#0A0A0A" }}
@@ -30,14 +42,17 @@ function WelcomePage({ onEnter }) {
 
      
       {/* Video */}
-{hasVideo && <div className="w-full max-w-lg mb-8">
+{!videoFailed && <div className="w-full max-w-lg mb-8">
   <video
-    src={videoSrc}
+    ref={videoRef}
+    src={`${API}/welcome-video`}
     autoPlay
     muted
-    controls
-    playsInline
     loop
+    playsInline
+    preload="auto"
+    controls
+    onError={() => setVideoFailed(true)}
     className="w-full border-2 border-yellow-500 shadow-lg"
     style={{ boxShadow: "0 0 30px rgba(255,215,0,0.3)" }}
     data-testid="welcome-video"
