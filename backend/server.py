@@ -51,7 +51,6 @@ app = FastAPI(
 # Keep environment names compatible with the existing deployment.
 MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
 DB_NAME = os.getenv("DB_NAME", "dogs_music_parody")
-ONE_MIN_AI_API_KEY = os.getenv("ONE_MIN_AI_API_KEY", "")
 mongo_client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
 db = mongo_client[DB_NAME]
 cloudinary.config(secure=True)  # Reads CLOUDINARY_URL when configured.
@@ -61,6 +60,12 @@ if not os.getenv("CLOUDINARY_URL"):
         api_key=os.getenv("CLOUDINARY_API_KEY"),
         api_secret=os.getenv("CLOUDINARY_API_SECRET"),
     )
+if not HF_TOKEN:
+    logger.warning(
+        "HF_TOKEN is not set. The Wan space rejects unauthenticated generation "
+        "requests, so generating will fail until it is configured."
+    )
+
 api_router = APIRouter(prefix="/api")
 
 
@@ -93,7 +98,7 @@ class GenerateVideoRequest(BaseModel):
     subject_media_ids: List[str] = Field(min_length=1, max_length=1)
     audio_file_id: Optional[str] = None
     prompt: str = Field(min_length=1, max_length=2500)
-    duration: Literal[3] = 3
+    duration: int = Field(default=10, ge=3, le=15)
     audio_start_seconds: float = Field(default=0, ge=0, le=86400)
     aspect_ratio: Literal["16:9", "9:16", "1:1"] = "16:9"
 
@@ -108,7 +113,7 @@ class VideoGeneration(BaseModel):
     subject_media_ids: List[str]
     audio_file_id: Optional[str] = None
     prompt: str
-    duration: int = 15
+    duration: int = 10
     audio_start_seconds: float = 0
     aspect_ratio: str = "16:9"
 
@@ -177,13 +182,14 @@ def validate_upload(
         return "image"
 
     if normalized_type in {"audio", "music"}:
-        valid_content_type = (
-            content_type is not None
-            and content_type.startswith("audio/")
+        valid_content_type = content_type is not None and (
+            content_type.startswith("audio/")
+            or content_type.startswith("video/")
         )
 
         if (
             ext not in ALLOWED_AUDIO_EXTENSIONS
+            and ext not in ALLOWED_VIDEO_EXTENSIONS
             and not valid_content_type
         ):
             raise HTTPException(
@@ -312,13 +318,19 @@ def normalize_aspect_ratio(value: str) -> str:
     return value if value in {"1:1", "16:9", "9:16"} else "16:9"
 
 
-async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
-    headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
-    data = [
+def wan_request_data(image_url: str, prompt: str, duration: float) -> list:
+    """The 16 positional arguments /generate_video on the Space expects."""
+
+    return [
         {"path": image_url, "meta": {"_type": "gradio.FileData"}},
         None, prompt, 4, "", duration, 1, 1, 42, True,
         6, "UniPCMultistep", 3, 16, True, True,
     ]
+
+
+async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+    data = wan_request_data(image_url, prompt, duration)
     async with httpx.AsyncClient(timeout=900.0, follow_redirects=True, headers=headers) as client:
         response = await client.post(
             f"{HF_SPACE_URL}/gradio_api/call/generate_video", json={"data": data}
@@ -601,6 +613,11 @@ async def health() -> dict:
         ),
         "database": database,
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "video_provider_configured": bool(HF_TOKEN),
+        "storage_configured": bool(
+            os.getenv("CLOUDINARY_URL")
+            or os.getenv("CLOUDINARY_CLOUD_NAME")
+        ),
     }
 
 

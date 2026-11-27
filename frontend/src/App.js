@@ -79,7 +79,7 @@ function MainApp() {
 
   const API = getApi();
   const pollTimer = useRef(null);
-  const duration = 3;
+  const duration = 10;
   const [aspectRatio, setAspectRatio] = useState("16:9");
   useEffect(() => () => clearTimeout(pollTimer.current), []);
 
@@ -207,7 +207,7 @@ function MainApp() {
 
               {/* Primary: Upload audio file */}
               <label className="upload-zone block p-6 text-center cursor-pointer mb-3">
-                <input type="file" accept="audio/*" onChange={handleAudioUpload} className="hidden" disabled={uploading || generating}
+                <input type="file" accept="audio/*,video/mp4" onChange={handleAudioUpload} className="hidden" disabled={uploading || generating}
                        data-testid="audio-file-input" />
                 <div className="text-sm font-bold uppercase gold-text">{audioFile ? audioFile.original_filename : "CHOOSE A SONG FROM YOUR PHONE"}</div>
                 <div className="text-xs mt-1" style={{ color: "#888" }}>MP3, M4A, WAV, or other audio from your phone</div>

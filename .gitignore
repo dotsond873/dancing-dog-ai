@@ -88,3 +88,7 @@ credentials.json
 *.pem
 *.key
 .credentials
+
+# Template env files are safe to commit
+!.env.example
+!**/.env.example
