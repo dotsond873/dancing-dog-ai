@@ -34,7 +34,10 @@ logger = logging.getLogger("dogs-music-parody")
 
 APP_NAME = "dogs-music-parody"
 HF_SPACE_URL = "https://kulkas2pintu-wan777.hf.space"
-HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+WAN_TIMEOUT_SECONDS = 900
+generation_lock = asyncio.Lock()
+active_generation: asyncio.Task | None = None
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
@@ -329,9 +332,17 @@ def wan_request_data(image_url: str, prompt: str, duration: float) -> list:
 
 
 async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
+    try:
+        async with asyncio.timeout(WAN_TIMEOUT_SECONDS):
+            return await _request_wan_video(image_url, prompt, duration)
+    except (TimeoutError, httpx.TimeoutException):
+        raise RuntimeError("The shared video generator timed out. Try again later.") from None
+
+
+async def _request_wan_video(image_url: str, prompt: str, duration: int) -> str:
     headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
     data = wan_request_data(image_url, prompt, duration)
-    async with httpx.AsyncClient(timeout=900.0, follow_redirects=True, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=WAN_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
         response = await client.post(
             f"{HF_SPACE_URL}/gradio_api/call/generate_video", json={"data": data}
         )
@@ -815,6 +826,8 @@ async def generate_video(
     request: GenerateVideoRequest,
 ) -> VideoGeneration:
 
+    global active_generation
+
     prompt = request.prompt.strip()
 
     if not prompt:
@@ -828,6 +841,9 @@ async def generate_video(
             status_code=400,
             detail="Upload a subject image first.",
         )
+
+    if not HF_TOKEN:
+        raise HTTPException(503, "Video generation is unavailable until Hugging Face is configured.")
 
     subject = await db.media_uploads.find_one({
         "id": request.subject_media_ids[0], "media_type": "image", "is_deleted": False,
@@ -854,15 +870,11 @@ async def generate_video(
         ),
     )
 
-    await db.video_generations.insert_one(
-        generation.model_dump()
-    )
-
-    asyncio.create_task(
-        generate_video_background(
-            generation.id
-        )
-    )
+    async with generation_lock:
+        if active_generation is not None and not active_generation.done():
+            raise HTTPException(429, "A video is already generating. Try again when it finishes.")
+        await db.video_generations.insert_one(generation.model_dump())
+        active_generation = asyncio.create_task(generate_video_background(generation.id))
 
     return generation
 

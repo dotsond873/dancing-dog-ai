@@ -94,9 +94,14 @@ function MainApp() {
 
   const API = getApi();
   const pollTimer = useRef(null);
+  const pollVersion = useRef(0);
   const duration = 10;
   const [aspectRatio, setAspectRatio] = useState("16:9");
-  useEffect(() => () => clearTimeout(pollTimer.current), []);
+  const stopPolling = useCallback(() => {
+    clearTimeout(pollTimer.current);
+    pollVersion.current += 1;
+  }, []);
+  useEffect(() => stopPolling, [stopPolling]);
 
   const loadVideos = useCallback(async () => {
     try { const r = await axios.get(`${API}/videos`); setVideos(Array.isArray(r.data) ? r.data : []); } catch (e) { console.error(e); }
@@ -144,7 +149,8 @@ function MainApp() {
   const handleGenerate = async () => {
     if (subjectFiles.length === 0) { alert("Upload at least one subject image"); return; }
     if (!audioFile) { setStatusMsg("Choose a song saved on your phone first."); return; }
-    setGenerating(true); setCurrentVideo(null);
+    stopPolling();
+    setGenerating(true); setCurrentVideo(null); setStatusMsg("");
     try {
       const r = await axios.post(`${API}/generate-video`, {
         subject_media_ids: subjectFiles.map(f => f.id),
@@ -156,16 +162,19 @@ function MainApp() {
   };
 
   const pollStatus = (id) => {
-    clearTimeout(pollTimer.current);
+    stopPolling();
+    const version = pollVersion.current;
     const poll = async () => {
       try {
-        const r = await axios.get(`${API}/videos/${id}`);
+        const r = await axios.get(`${API}/videos/${id}`, { timeout: 60000 });
+        if (version !== pollVersion.current) return;
         setCurrentVideo(r.data);
         if (["completed", "failed"].includes(r.data.status)) {
           setGenerating(false); loadVideos(); return;
         }
         pollTimer.current = setTimeout(poll, 5000);
       } catch (e) {
+        if (version !== pollVersion.current) return;
         setGenerating(false);
         setStatusMsg("Connection interrupted. Select your video in Previous Generations to check it again.");
         loadVideos();
@@ -380,7 +389,7 @@ function MainApp() {
                 <div className="space-y-2">
                   {videos.slice(0, 8).map(v => (
                     <div key={v.id} className="p-2 border border-gray-700 cursor-pointer hover:border-yellow-500 transition-colors"
-                         onClick={() => { clearTimeout(pollTimer.current); setCurrentVideo(v); const active = !["completed", "failed"].includes(v.status); setGenerating(active); if (active) pollStatus(v.id); }} data-testid={`video-history-${v.id}`}>
+                         onClick={() => { stopPolling(); setCurrentVideo(v); const active = !["completed", "failed"].includes(v.status); setGenerating(active); if (active) pollStatus(v.id); }} data-testid={`video-history-${v.id}`}>
                       <div className="flex justify-between items-start">
                         <p className="text-xs flex-1" style={{ color: "#CCC" }}>{v.prompt.substring(0, 50)}...</p>
                         <span className="px-2 py-0.5 text-xs font-bold ml-2"

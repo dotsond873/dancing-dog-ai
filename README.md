@@ -86,6 +86,13 @@ frontend build is included.
 Offline tests do not verify animation quality, choreography, or a live
 generation — those need configured services and the space's GPU quota.
 
+## Keeping the app free
+
+Use a Free Render instance, a free Atlas cluster, Cloudinary’s free plan, and
+a Hugging Face token from a free account. Generation uses the public Space’s
+shared ZeroGPU quota, which can run out. The app runs one generation at a time
+per instance to limit demand on that quota and the Render instance.
+
 ## Limits worth knowing
 
 - **The API has no authentication.** Anyone with the URL can start generations
