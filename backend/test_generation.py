@@ -106,3 +106,97 @@ def test_music_offset_and_short_song_keep_the_clip_length(tmp_path):
     ]))
     assert abs(float(metadata["format"]["duration"]) - 10) < 0.3
     assert {s["codec_type"] for s in metadata["streams"]} == {"video", "audio"}
+
+
+def test_missing_hugging_face_token_fails_before_creating_a_job(monkeypatch):
+    monkeypatch.setattr(server, "HF_TOKEN", "")
+    monkeypatch.setattr(server, "db", None)
+    response = _request(
+        "post", "/api/generate-video",
+        json={"subject_media_ids": ["pet"], "prompt": "Dance"},
+    )
+    assert response.status_code == 503
+
+
+def test_generation_limit_releases_when_a_job_finishes(monkeypatch):
+    media = SimpleNamespace(find_one=AsyncMock(return_value={"id": "pet"}))
+    jobs = SimpleNamespace(insert_one=AsyncMock())
+    monkeypatch.setattr(server, "db", SimpleNamespace(media_uploads=media, video_generations=jobs))
+    monkeypatch.setattr(server, "HF_TOKEN", "configured-token")
+    monkeypatch.setattr(server, "active_generation", None)
+
+    async def check():
+        ready = asyncio.Event()
+
+        async def generate(_):
+            await ready.wait()
+
+        monkeypatch.setattr(server, "generate_video_background", generate)
+        request = server.GenerateVideoRequest(subject_media_ids=["pet"], prompt="Dance")
+        results = await asyncio.gather(
+            server.generate_video(request), server.generate_video(request), return_exceptions=True
+        )
+        try:
+            assert sum(isinstance(result, server.VideoGeneration) for result in results) == 1
+            rejected = next(result for result in results if isinstance(result, server.HTTPException))
+            assert rejected.status_code == 429
+            assert jobs.insert_one.await_count == 1
+        finally:
+            ready.set()
+            await server.active_generation
+
+        await server.generate_video(request)
+        await server.active_generation
+        assert jobs.insert_one.await_count == 2
+
+    asyncio.run(check())
+
+
+def test_wan_stream_has_a_total_deadline(monkeypatch):
+    async def never_finish(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "WAN_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(server, "_request_wan_video", never_finish)
+    with pytest.raises(RuntimeError, match="timed out"):
+        asyncio.run(server.generate_wan_video("https://media.example/pet.png", "Dance", 10))
+
+
+def test_database_failures_are_reported_without_the_password():
+    problem = RuntimeError(
+        "Timed out: mongodb+srv://dotsond873:sup3rsecret@cluster0.ab12c.mongodb.net/dogs"
+    )
+    message = server.safe_database_error(problem)
+
+    assert "sup3rsecret" not in message
+    assert "cluster0.ab12c.mongodb.net" not in message
+    assert message.startswith("RuntimeError:")
+
+
+def test_health_explains_why_the_database_is_down(monkeypatch):
+    async def failing_ping(*args, **kwargs):
+        raise RuntimeError(
+            "connection refused: mongodb+srv://user:secret@cluster0.ab12c.mongodb.net/dogs"
+        )
+
+    monkeypatch.setattr(server, "db", SimpleNamespace(command=failing_ping))
+
+    body = _request("get", "/api/health").json()
+
+    assert body["status"] == "degraded"
+    assert body["database"] == "unavailable"
+    assert "<redacted>" in body["database_error"]
+    assert "secret" not in body["database_error"]
+    assert "ab12c" not in body["database_error"]
+
+
+def test_database_outage_returns_503_not_500(monkeypatch):
+    collection = SimpleNamespace(
+        find_one=AsyncMock(side_effect=server.PyMongoError("no route to host"))
+    )
+    monkeypatch.setattr(server, "db", SimpleNamespace(media_uploads=collection))
+
+    response = _request("get", "/api/files/anything")
+
+    assert response.status_code == 503
+    assert "database" in response.json()["detail"].lower()

@@ -42,7 +42,7 @@ function WelcomePage({ onEnter }) {
 
      
       {/* Video */}
-{!videoFailed && <div className="w-full max-w-lg mb-8">
+{!videoFailed ? <div className="w-full max-w-lg mb-8">
   <video
     ref={videoRef}
     src={`${API}/welcome-video`}
@@ -57,7 +57,12 @@ function WelcomePage({ onEnter }) {
     style={{ boxShadow: "0 0 30px rgba(255,215,0,0.3)" }}
     data-testid="welcome-video"
   />
-</div>}
+</div> : (
+  <div className="w-full max-w-lg mb-8 p-4 border-2 border-gray-700 text-center text-xs"
+       style={{ color: "#888" }} data-testid="welcome-video-unavailable">
+    Welcome video unavailable right now.
+  </div>
+)}
 
       {/* Enter Button */}
       <button onClick={onEnter}
@@ -94,9 +99,14 @@ function MainApp() {
 
   const API = getApi();
   const pollTimer = useRef(null);
+  const pollVersion = useRef(0);
   const duration = 10;
   const [aspectRatio, setAspectRatio] = useState("16:9");
-  useEffect(() => () => clearTimeout(pollTimer.current), []);
+  const stopPolling = useCallback(() => {
+    clearTimeout(pollTimer.current);
+    pollVersion.current += 1;
+  }, []);
+  useEffect(() => stopPolling, [stopPolling]);
 
   const loadVideos = useCallback(async () => {
     try { const r = await axios.get(`${API}/videos`); setVideos(Array.isArray(r.data) ? r.data : []); } catch (e) { console.error(e); }
@@ -144,7 +154,8 @@ function MainApp() {
   const handleGenerate = async () => {
     if (subjectFiles.length === 0) { alert("Upload at least one subject image"); return; }
     if (!audioFile) { setStatusMsg("Choose a song saved on your phone first."); return; }
-    setGenerating(true); setCurrentVideo(null);
+    stopPolling();
+    setGenerating(true); setCurrentVideo(null); setStatusMsg("");
     try {
       const r = await axios.post(`${API}/generate-video`, {
         subject_media_ids: subjectFiles.map(f => f.id),
@@ -156,16 +167,19 @@ function MainApp() {
   };
 
   const pollStatus = (id) => {
-    clearTimeout(pollTimer.current);
+    stopPolling();
+    const version = pollVersion.current;
     const poll = async () => {
       try {
-        const r = await axios.get(`${API}/videos/${id}`);
+        const r = await axios.get(`${API}/videos/${id}`, { timeout: 60000 });
+        if (version !== pollVersion.current) return;
         setCurrentVideo(r.data);
         if (["completed", "failed"].includes(r.data.status)) {
           setGenerating(false); loadVideos(); return;
         }
         pollTimer.current = setTimeout(poll, 5000);
       } catch (e) {
+        if (version !== pollVersion.current) return;
         setGenerating(false);
         setStatusMsg("Connection interrupted. Select your video in Previous Generations to check it again.");
         loadVideos();
@@ -265,7 +279,7 @@ function MainApp() {
                 <label className="block gold-text text-sm mt-3" htmlFor="song-start">Start song at {audioStart.toFixed(1)} seconds</label>
                 <input id="song-start" type="range" min="0" max={Math.max(0, audioLength - 3)} step="0.1" value={audioStart}
                   disabled={generating} className="w-full" onChange={e => { const t = Number(e.target.value); setAudioStart(t); if (audioPlayer.current) audioPlayer.current.currentTime = t; }} />
-                <p className="text-xs text-gray-400">Pick a 3-second section. Choose an audio file saved on your device; offline downloads inside streaming apps may not appear here.</p>
+                <p className="text-xs text-gray-400">The clip is 10 seconds long and starts where you put the slider. Choose an audio file saved on your device; offline downloads inside streaming apps may not appear here.</p>
               </div>}
               {audioFile && (
                 <div className="mt-2 p-2 border border-green-700 text-xs font-bold" style={{ backgroundColor: "rgba(0,128,0,0.15)", color: "#4ADE80" }}
@@ -309,7 +323,7 @@ function MainApp() {
             </div>
 
             <div className="neo-card p-4 flex flex-wrap gap-4">
-              <p className="gold-text text-sm">3-second dance video</p>
+              <p className="gold-text text-sm">10-second dance video</p>
               <p className="text-xs text-gray-400">Video follows your photo’s shape. Shared AI has daily limits and queues.</p>
             </div>
             {/* Generate */}
@@ -319,7 +333,7 @@ function MainApp() {
                              borderColor: "#FFD700", boxShadow: "4px 4px 0 #333",
                              cursor: canGenerate ? "pointer" : "not-allowed" }}
                     data-testid="generate-button">
-              {generating ? "GENERATING..." : "GENERATE 3-SECOND VIDEO"}
+              {generating ? "GENERATING..." : "GENERATE 10-SECOND VIDEO"}
             </button>
             {statusMsg && <p className="text-center text-xs font-bold gold-text" role="status" data-testid="status-msg">{statusMsg}</p>}
           </div>
@@ -380,7 +394,7 @@ function MainApp() {
                 <div className="space-y-2">
                   {videos.slice(0, 8).map(v => (
                     <div key={v.id} className="p-2 border border-gray-700 cursor-pointer hover:border-yellow-500 transition-colors"
-                         onClick={() => { clearTimeout(pollTimer.current); setCurrentVideo(v); const active = !["completed", "failed"].includes(v.status); setGenerating(active); if (active) pollStatus(v.id); }} data-testid={`video-history-${v.id}`}>
+                         onClick={() => { stopPolling(); setCurrentVideo(v); const active = !["completed", "failed"].includes(v.status); setGenerating(active); if (active) pollStatus(v.id); }} data-testid={`video-history-${v.id}`}>
                       <div className="flex justify-between items-start">
                         <p className="text-xs flex-1" style={{ color: "#CCC" }}>{v.prompt.substring(0, 50)}...</p>
                         <span className="px-2 py-0.5 text-xs font-bold ml-2"

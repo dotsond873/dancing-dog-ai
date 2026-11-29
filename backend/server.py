@@ -5,6 +5,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,10 +21,11 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
+from pymongo.errors import PyMongoError
 
 # Configuration
 ROOT_DIR = Path(__file__).resolve().parent
@@ -34,7 +36,10 @@ logger = logging.getLogger("dogs-music-parody")
 
 APP_NAME = "dogs-music-parody"
 HF_SPACE_URL = "https://kulkas2pintu-wan777.hf.space"
-HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+WAN_TIMEOUT_SECONDS = 900
+generation_lock = asyncio.Lock()
+active_generation: asyncio.Task | None = None
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
@@ -49,10 +54,32 @@ app = FastAPI(
 )
 
 # Keep environment names compatible with the existing deployment.
-MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
-DB_NAME = os.getenv("DB_NAME", "dogs_music_parody")
+MONGO_URL = os.getenv("MONGO_URL", "").strip()
+DB_NAME = os.getenv("DB_NAME", "").strip() or "dogs_music_parody"
+
+if not MONGO_URL:
+    MONGO_URL = "mongodb://localhost:27017"
+    logger.warning(
+        "MONGO_URL is not set, so the app fell back to %s. A hosted instance "
+        "cannot reach that address; set MONGO_URL to the Atlas connection "
+        "string.",
+        MONGO_URL,
+    )
+
 mongo_client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
 db = mongo_client[DB_NAME]
+
+MONGO_URI_PATTERN = re.compile(r"mongodb(\+srv)?://[^\s\"']+")
+MONGO_CLUSTER_PATTERN = re.compile(r"[A-Za-z0-9.-]+\.mongodb\.net")
+
+
+def safe_database_error(exc: Exception) -> str:
+    """Describe a database failure without leaking the connection string."""
+
+    message = f"{type(exc).__name__}: {exc}"
+    message = MONGO_URI_PATTERN.sub("mongodb://<redacted>", message)
+    message = MONGO_CLUSTER_PATTERN.sub("<cluster>", message)
+    return message[:300]
 cloudinary.config(secure=True)  # Reads CLOUDINARY_URL when configured.
 if not os.getenv("CLOUDINARY_URL"):
     cloudinary.config(
@@ -329,9 +356,17 @@ def wan_request_data(image_url: str, prompt: str, duration: float) -> list:
 
 
 async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
+    try:
+        async with asyncio.timeout(WAN_TIMEOUT_SECONDS):
+            return await _request_wan_video(image_url, prompt, duration)
+    except (TimeoutError, httpx.TimeoutException):
+        raise RuntimeError("The shared video generator timed out. Try again later.") from None
+
+
+async def _request_wan_video(image_url: str, prompt: str, duration: int) -> str:
     headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
     data = wan_request_data(image_url, prompt, duration)
-    async with httpx.AsyncClient(timeout=900.0, follow_redirects=True, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=WAN_TIMEOUT_SECONDS, follow_redirects=True, headers=headers) as client:
         response = await client.post(
             f"{HF_SPACE_URL}/gradio_api/call/generate_video", json={"data": data}
         )
@@ -601,9 +636,11 @@ async def health() -> dict:
     try:
         await db.command("ping")
         database = "connected"
+        database_error = None
 
-    except Exception:
+    except Exception as exc:
         database = "unavailable"
+        database_error = safe_database_error(exc)
 
     return {
         "status": (
@@ -612,6 +649,7 @@ async def health() -> dict:
             else "degraded"
         ),
         "database": database,
+        "database_error": database_error,
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "video_provider_configured": bool(HF_TOKEN),
         "storage_configured": bool(
@@ -804,7 +842,9 @@ async def get_welcome_video():
     # Cloudinary converts legacy phone recordings to browser-compatible MP4.
     if video_url.startswith("https://res.cloudinary.com/") and video_url.lower().endswith(".3gp"):
         video_url = video_url[:-4] + ".mp4"
-    return RedirectResponse(video_url)
+    return RedirectResponse(
+        video_url, headers={"Cache-Control": "public, max-age=3600"}
+    )
 
 
 @api_router.post(
@@ -814,6 +854,8 @@ async def get_welcome_video():
 async def generate_video(
     request: GenerateVideoRequest,
 ) -> VideoGeneration:
+
+    global active_generation
 
     prompt = request.prompt.strip()
 
@@ -828,6 +870,9 @@ async def generate_video(
             status_code=400,
             detail="Upload a subject image first.",
         )
+
+    if not HF_TOKEN:
+        raise HTTPException(503, "Video generation is unavailable until Hugging Face is configured.")
 
     subject = await db.media_uploads.find_one({
         "id": request.subject_media_ids[0], "media_type": "image", "is_deleted": False,
@@ -854,15 +899,11 @@ async def generate_video(
         ),
     )
 
-    await db.video_generations.insert_one(
-        generation.model_dump()
-    )
-
-    asyncio.create_task(
-        generate_video_background(
-            generation.id
-        )
-    )
+    async with generation_lock:
+        if active_generation is not None and not active_generation.done():
+            raise HTTPException(429, "A video is already generating. Try again when it finishes.")
+        await db.video_generations.insert_one(generation.model_dump())
+        active_generation = asyncio.create_task(generate_video_background(generation.id))
 
     return generation
 
@@ -931,6 +972,37 @@ async def get_video_content(
 # ============================================================
 # App setup
 # ============================================================
+
+@app.exception_handler(PyMongoError)
+async def database_unavailable_handler(
+    _request, exc: PyMongoError
+) -> JSONResponse:
+    logger.error("Database request failed: %s", safe_database_error(exc))
+
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": (
+                "The server cannot reach its database right now. "
+                "Try again in a minute."
+            )
+        },
+    )
+
+
+@app.on_event("startup")
+async def log_database_connection() -> None:
+    """Make the real connection result visible in the deployment logs."""
+
+    try:
+        await db.command("ping")
+        logger.info("Database connection OK (db=%s).", DB_NAME)
+
+    except Exception as exc:
+        logger.error(
+            "Database connection FAILED: %s", safe_database_error(exc)
+        )
+
 
 app.include_router(api_router)
 
