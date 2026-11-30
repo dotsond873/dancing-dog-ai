@@ -29,6 +29,7 @@ Copy `backend/.env.example` to `backend/.env` and fill it in.
 
 | Variable | Purpose |
 | --- | --- |
+| `GENERATION_ACCESS_CODE` | Required to generate. Set a separate random password in Render and enter it in the app. |
 | `ONE_MIN_AI_API_KEY` | Preferred. Uses 1min.AI credits per generated second. |
 | `HF_TOKEN` | Alternative. Hugging Face token for the Wan space (read access is enough). |
 | `MONGO_URL`, `DB_NAME` | Where uploads, generations and the welcome video are stored. |
@@ -94,9 +95,7 @@ per instance to limit demand on that quota and the Render instance.
 
 ## Limits worth knowing
 
-- **The API has no authentication.** Anyone with the URL can start generations
-  and consume 1min.AI credits or shared GPU quota. Keep the URL private, or add an access code
-  before sharing it.
+- Starting a video requires the shared generation access code for either provider. Upload and playback routes remain public.
 - History is shared across everyone who opens the app.
 - The Wan space is a free public Space: it can be busy, asleep, or out of daily
   GPU quota, and it will then fail with a readable message. Generation runs as

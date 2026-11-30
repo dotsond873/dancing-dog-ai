@@ -92,6 +92,7 @@ function MainApp() {
   const audioPlayer = useRef(null);
   useEffect(() => () => { if (audioPreview) URL.revokeObjectURL(audioPreview); }, [audioPreview]);
   const [uploading, setUploading] = useState(false);
+  const [accessCode, setAccessCode] = useState("");
   const [generating, setGenerating] = useState(false);
   const [videos, setVideos] = useState([]);
   const [currentVideo, setCurrentVideo] = useState(null);
@@ -161,9 +162,13 @@ function MainApp() {
         subject_media_ids: subjectFiles.map(f => f.id),
         audio_file_id: audioFile?.id || null,
         prompt: buildPrompt(), duration, aspect_ratio: aspectRatio, audio_start_seconds: audioStart
-      });
+      }, { headers: { Authorization: `Bearer ${accessCode.trim()}` } });
       setCurrentVideo(r.data); pollStatus(r.data.id);
-    } catch (e) { alert(e.response?.data?.detail || "Generation failed"); setGenerating(false); }
+    } catch (e) {
+      if (e.response?.status === 401) setAccessCode("");
+      setStatusMsg(e.response?.data?.detail || "Generation failed");
+      setGenerating(false);
+    }
   };
 
   const pollStatus = (id) => {
@@ -189,7 +194,7 @@ function MainApp() {
   };
 
   const removeFile = (id) => setSubjectFiles(prev => prev.filter(f => f.id !== id));
-  const canGenerate = !generating && !uploading && subjectFiles.length > 0 && audioFile && (dance !== "Custom" || actions.trim());
+  const canGenerate = accessCode.trim() && !generating && !uploading && subjectFiles.length > 0 && audioFile && (dance !== "Custom" || actions.trim());
 
   return (
     <div className="min-h-screen" style={{ backgroundColor: "#0A0A0A" }}>
@@ -326,6 +331,12 @@ function MainApp() {
               <p className="gold-text text-sm">10-second dance video</p>
               <p className="text-xs text-gray-400">Video follows your photo’s shape. Shared AI has daily limits and queues.</p>
             </div>
+            <label className="neo-card p-4 block">
+              <span className="block gold-text mb-2">Generation access code</span>
+              <input type="password" autoCapitalize="none" spellCheck={false}
+                     className="w-full p-2 bg-black text-white border border-gray-600"
+                     value={accessCode} onChange={e => setAccessCode(e.target.value)} />
+            </label>
             {/* Generate */}
             <button onClick={handleGenerate} disabled={!canGenerate}
                     className="neo-button w-full px-6 py-4 text-lg font-black uppercase tracking-wide border-2"

@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,7 @@ import cloudinary
 import cloudinary.uploader
 import httpx
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +39,7 @@ APP_NAME = "dogs-music-parody"
 HF_SPACE_URL = "https://kulkas2pintu-wan777.hf.space"
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 ONE_MIN_AI_API_KEY = os.getenv("ONE_MIN_AI_API_KEY", "").strip()
+GENERATION_ACCESS_CODE = os.getenv("GENERATION_ACCESS_CODE", "").strip()
 WAN_TIMEOUT_SECONDS = 900
 generation_lock = asyncio.Lock()
 active_generation: asyncio.Task | None = None
@@ -884,9 +886,16 @@ async def get_welcome_video():
 )
 async def generate_video(
     request: GenerateVideoRequest,
+    authorization: Optional[str] = Header(default=None),
 ) -> VideoGeneration:
 
     global active_generation
+
+    if not GENERATION_ACCESS_CODE:
+        raise HTTPException(503, "Video generation needs a generation access code configured on the server.")
+    scheme, _, code = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not secrets.compare_digest(code.encode(), GENERATION_ACCESS_CODE.encode()):
+        raise HTTPException(401, "Enter the correct generation access code.")
 
     prompt = request.prompt.strip()
 
