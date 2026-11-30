@@ -109,16 +109,19 @@ def test_music_offset_and_short_song_keep_the_clip_length(tmp_path):
 
 
 def test_missing_hugging_face_token_fails_before_creating_a_job(monkeypatch):
+    monkeypatch.setattr(server, "GENERATION_ACCESS_CODE", "test-code")
+    monkeypatch.setattr(server, "ONE_MIN_AI_API_KEY", "")
     monkeypatch.setattr(server, "HF_TOKEN", "")
     monkeypatch.setattr(server, "db", None)
     response = _request(
-        "post", "/api/generate-video",
+        "post", "/api/generate-video", headers={"Authorization": "Bearer test-code"},
         json={"subject_media_ids": ["pet"], "prompt": "Dance"},
     )
     assert response.status_code == 503
 
 
 def test_generation_limit_releases_when_a_job_finishes(monkeypatch):
+    monkeypatch.setattr(server, "GENERATION_ACCESS_CODE", "test-code")
     media = SimpleNamespace(find_one=AsyncMock(return_value={"id": "pet"}))
     jobs = SimpleNamespace(insert_one=AsyncMock())
     monkeypatch.setattr(server, "db", SimpleNamespace(media_uploads=media, video_generations=jobs))
@@ -134,7 +137,7 @@ def test_generation_limit_releases_when_a_job_finishes(monkeypatch):
         monkeypatch.setattr(server, "generate_video_background", generate)
         request = server.GenerateVideoRequest(subject_media_ids=["pet"], prompt="Dance")
         results = await asyncio.gather(
-            server.generate_video(request), server.generate_video(request), return_exceptions=True
+            server.generate_video(request, "Bearer test-code"), server.generate_video(request, "Bearer test-code"), return_exceptions=True
         )
         try:
             assert sum(isinstance(result, server.VideoGeneration) for result in results) == 1
@@ -145,7 +148,7 @@ def test_generation_limit_releases_when_a_job_finishes(monkeypatch):
             ready.set()
             await server.active_generation
 
-        await server.generate_video(request)
+        await server.generate_video(request, "Bearer test-code")
         await server.active_generation
         assert jobs.insert_one.await_count == 2
 
@@ -200,3 +203,43 @@ def test_database_outage_returns_503_not_500(monkeypatch):
 
     assert response.status_code == 503
     assert "database" in response.json()["detail"].lower()
+
+
+def test_one_min_uses_uploaded_image_and_returns_video(monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    photo = BytesIO()
+    Image.new("RGB", (250, 250)).save(photo, format="PNG")
+    monkeypatch.setattr(server, "download_bytes", AsyncMock(return_value=photo.getvalue()))
+    monkeypatch.setattr(server, "ONE_MIN_AI_API_KEY", "unit-test")
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.headers["API-KEY"] == "unit-test"
+        if request.url.path == "/api/assets":
+            assert b'name="asset"' in request.content
+            return httpx.Response(200, json={"asset": {"key": "images/test.jpg"}})
+        prompt = json.loads(request.content)["promptObject"]
+        assert (prompt["imageUrl"], prompt["prompt"], prompt["duration"]) == ("images/test.jpg", "Dance", 10)
+        return httpx.Response(200, json={"aiRecord": {"status": "SUCCESS", "temporaryUrl": "https://example.org/test.mp4"}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    assert asyncio.run(server.generate_wan_video("https://example.org/pet.png", "Dance", 10)) == "https://example.org/test.mp4"
+    assert calls == ["/api/assets", "/api/features"]
+
+@pytest.mark.parametrize(("configured", "header", "status"), [
+    ("", "Bearer test-code", 503),
+    ("test-code", "", 401),
+    ("test-code", "Bearer wrong", 401),
+    ("test-code", "Basic test-code", 401),
+])
+def test_generation_access_checked_before_job_creation(monkeypatch, configured, header, status):
+    monkeypatch.setattr(server, "GENERATION_ACCESS_CODE", configured)
+    monkeypatch.setattr(server, "db", None)
+    result = _request("post", "/api/generate-video",
+                      headers={"Authorization": header} if header else {},
+                      json={"subject_media_ids": ["pet"], "prompt": "Dance"})
+    assert result.status_code == status

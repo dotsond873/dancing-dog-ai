@@ -8,9 +8,8 @@ style, video format and the starting point of a song from your device.
 1. The subject image and the music are uploaded to Cloudinary and recorded in
    MongoDB. A video container is accepted as music — `ffmpeg` uses its audio
    track — which is how phone ringtone downloads arrive.
-2. The image path, your prompt and the duration go to the Wan space on Hugging
-   Face (`kulkas2pintu-wan777.hf.space`) through its Gradio call API; the job
-   streams events until it completes.
+2. With `ONE_MIN_AI_API_KEY`, the backend uploads the first frame to 1min.AI
+   and requests a 720p Wan 2.7 clip. Otherwise it uses the Hugging Face Wan Space.
 3. The clip is downloaded, your track is muxed on with `ffmpeg` (`-ss` for the
    chosen start point, `-af apad -shortest` so a short song still fills the
    clip), and the result is stored on Cloudinary.
@@ -19,8 +18,7 @@ style, video format and the starting point of a song from your device.
 
 ## Requirements
 
-- A Hugging Face token. The space runs on ZeroGPU and rejects unauthenticated
-  generation requests, so **generation fails without `HF_TOKEN`**.
+- A 1min.AI key with generation credits or a Hugging Face token.
 - MongoDB (local or an Atlas free tier) and Cloudinary.
 - `ffmpeg` on the host — the Dockerfile installs it.
 - Python 3.11 for the backend, Node for the frontend build.
@@ -31,7 +29,9 @@ Copy `backend/.env.example` to `backend/.env` and fill it in.
 
 | Variable | Purpose |
 | --- | --- |
-| `HF_TOKEN` | Required. Hugging Face token for the Wan space (read access is enough). |
+| `GENERATION_ACCESS_CODE` | Required to generate. Set a separate random password in Render and enter it in the app. |
+| `ONE_MIN_AI_API_KEY` | Preferred. Uses 1min.AI credits per generated second. |
+| `HF_TOKEN` | Alternative. Hugging Face token for the Wan space (read access is enough). |
 | `MONGO_URL`, `DB_NAME` | Where uploads, generations and the welcome video are stored. |
 | `CLOUDINARY_URL` | Cloudinary credentials, or the three separate `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` values. |
 | `CORS_ORIGINS` | Comma-separated origins if the frontend is hosted separately; `*` otherwise. |
@@ -95,9 +95,7 @@ per instance to limit demand on that quota and the Render instance.
 
 ## Limits worth knowing
 
-- **The API has no authentication.** Anyone with the URL can start generations
-  and burn the shared GPU quota. Keep the URL private, or add an access code
-  before sharing it.
+- Starting a video requires the shared generation access code for either provider. Upload and playback routes remain public.
 - History is shared across everyone who opens the app.
 - The Wan space is a free public Space: it can be busy, asleep, or out of daily
   GPU quota, and it will then fail with a readable message. Generation runs as
