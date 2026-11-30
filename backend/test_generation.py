@@ -200,3 +200,29 @@ def test_database_outage_returns_503_not_500(monkeypatch):
 
     assert response.status_code == 503
     assert "database" in response.json()["detail"].lower()
+
+
+def test_one_min_uses_uploaded_image_and_returns_video(monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    photo = BytesIO()
+    Image.new("RGB", (250, 250)).save(photo, format="PNG")
+    monkeypatch.setattr(server, "download_bytes", AsyncMock(return_value=photo.getvalue()))
+    monkeypatch.setattr(server, "ONE_MIN_AI_API_KEY", "unit-test")
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.headers["API-KEY"] == "unit-test"
+        if request.url.path == "/api/assets":
+            assert b'name="asset"' in request.content
+            return httpx.Response(200, json={"asset": {"key": "images/test.jpg"}})
+        prompt = json.loads(request.content)["promptObject"]
+        assert (prompt["imageUrl"], prompt["prompt"], prompt["duration"]) == ("images/test.jpg", "Dance", 10)
+        return httpx.Response(200, json={"aiRecord": {"status": "SUCCESS", "temporaryUrl": "https://example.org/test.mp4"}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    assert asyncio.run(server.generate_wan_video("https://example.org/pet.png", "Dance", 10)) == "https://example.org/test.mp4"
+    assert calls == ["/api/assets", "/api/features"]

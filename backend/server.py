@@ -37,6 +37,7 @@ logger = logging.getLogger("dogs-music-parody")
 APP_NAME = "dogs-music-parody"
 HF_SPACE_URL = "https://kulkas2pintu-wan777.hf.space"
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+ONE_MIN_AI_API_KEY = os.getenv("ONE_MIN_AI_API_KEY", "").strip()
 WAN_TIMEOUT_SECONDS = 900
 generation_lock = asyncio.Lock()
 active_generation: asyncio.Task | None = None
@@ -87,11 +88,9 @@ if not os.getenv("CLOUDINARY_URL"):
         api_key=os.getenv("CLOUDINARY_API_KEY"),
         api_secret=os.getenv("CLOUDINARY_API_SECRET"),
     )
-if not HF_TOKEN:
-    logger.warning(
-        "HF_TOKEN is not set. The Wan space rejects unauthenticated generation "
-        "requests, so generating will fail until it is configured."
-    )
+if not (ONE_MIN_AI_API_KEY or HF_TOKEN):
+    logger.warning("Set ONE_MIN_AI_API_KEY or HF_TOKEN to enable video generation.")
+
 
 api_router = APIRouter(prefix="/api")
 
@@ -355,9 +354,41 @@ def wan_request_data(image_url: str, prompt: str, duration: float) -> list:
     ]
 
 
+async def request_one_min_video(image_url: str, prompt: str, duration: int) -> str:
+    image = await download_bytes(image_url)
+    # Cloudinary URLs can refer to GIFs or older uploads. Send a supported first frame.
+    with Image.open(BytesIO(image)) as photo:
+        frame = BytesIO()
+        photo.convert("RGB").save(frame, format="JPEG", quality=92)
+    async with httpx.AsyncClient(
+        base_url="https://api.1min.ai/api/", timeout=WAN_TIMEOUT_SECONDS,
+        headers={"API-KEY": ONE_MIN_AI_API_KEY},
+    ) as client:
+        upload = await client.post("assets", files={"asset": ("subject.jpg", frame.getvalue(), "image/jpeg")})
+        upload.raise_for_status()
+        path = upload.json().get("asset", {}).get("key")
+        if not path:
+            raise RuntimeError("1min.AI did not return an uploaded image path.")
+        response = await client.post("features", json={
+            "type": "IMAGE_TO_VIDEO", "model": "wan2.7-i2v", "conversationId": "IMAGE_TO_VIDEO",
+            "promptObject": {
+                "mode": "first_frame", "imageUrl": path, "prompt": prompt,
+                "resolution": "720P", "duration": duration,
+            },
+        })
+        response.raise_for_status()
+        record = response.json().get("aiRecord", {})
+        url = record.get("temporaryUrl")
+        if record.get("status") != "SUCCESS" or not isinstance(url, str) or not url.startswith("https://"):
+            raise RuntimeError("1min.AI did not return a completed video.")
+        return url
+
+
 async def generate_wan_video(image_url: str, prompt: str, duration: int) -> str:
     try:
         async with asyncio.timeout(WAN_TIMEOUT_SECONDS):
+            if ONE_MIN_AI_API_KEY:
+                return await request_one_min_video(image_url, prompt, duration)
             return await _request_wan_video(image_url, prompt, duration)
     except (TimeoutError, httpx.TimeoutException):
         raise RuntimeError("The shared video generator timed out. Try again later.") from None
@@ -626,7 +657,7 @@ async def api_root() -> dict:
             "AN ODB PRODUCTION API"
         ),
         "version": "2.0.0",
-        "video_provider": "Hugging Face Wan",
+        "video_provider": "1min.AI Wan" if ONE_MIN_AI_API_KEY else "Hugging Face Wan",
     }
 
 
@@ -651,7 +682,7 @@ async def health() -> dict:
         "database": database,
         "database_error": database_error,
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "video_provider_configured": bool(HF_TOKEN),
+        "video_provider_configured": bool(ONE_MIN_AI_API_KEY or HF_TOKEN),
         "storage_configured": bool(
             os.getenv("CLOUDINARY_URL")
             or os.getenv("CLOUDINARY_CLOUD_NAME")
@@ -871,8 +902,8 @@ async def generate_video(
             detail="Upload a subject image first.",
         )
 
-    if not HF_TOKEN:
-        raise HTTPException(503, "Video generation is unavailable until Hugging Face is configured.")
+    if not (ONE_MIN_AI_API_KEY or HF_TOKEN):
+        raise HTTPException(503, "Video generation is unavailable until ONE_MIN_AI_API_KEY or HF_TOKEN is configured.")
 
     subject = await db.media_uploads.find_one({
         "id": request.subject_media_ids[0], "media_type": "image", "is_deleted": False,
